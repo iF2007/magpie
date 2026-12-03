@@ -48,6 +48,8 @@ func agyAskedWorld(t *testing.T) (ctx context.Context, on, other string, reads f
 		subscriptionUsageCache.Lock()
 		subscriptionUsageCache.data = nil
 		subscriptionUsageCache.Unlock()
+		agyEveryRead.Store(agyEveryAsked.Load())
+		agyEveryAt.Store(0)
 	}
 	forget()
 	t.Cleanup(forget)
@@ -309,5 +311,86 @@ func TestAgySwitchReadsPrintOnly(t *testing.T) {
 	}
 	if !strings.Contains(q.Error+q.ReadError, "older than "+agyPrintOnlyMin) {
 		t.Fatalf("Switch automatically's reading with an old agy-cli: %+v", q)
+	}
+}
+
+// Refreshing every allowance by hand (the Usage page's top-right Refresh,
+// tray panel Refresh, TUI r, gateway ReadAllCards — #8768) reads agy-cli's
+// active account once, as printOnly, while keeping other accounts' readings
+// intact. Opening the page (AskClaudeUsage) or an unasked read still asks
+// agy nothing.
+func TestAgyUsageReadOnRefreshAll(t *testing.T) {
+	ctx, on, other, reads := agyAskedWorld(t)
+	card := PluginID(agyCLIID)
+
+	// opening the page asks without all: agy is not read
+	AskClaudeUsage()
+	SubscriptionUsage(Asked(ctx))
+	if got := reads(); len(got) != 0 {
+		t.Fatalf("opening the page read agy: %q", got)
+	}
+
+	// seed a kept reading for the other account so we verify Refresh All keeps it
+	keepLast(SubscriptionQuota{
+		Provider: card,
+		Plan:     "Kept Other Plan",
+		Windows:  []QuotaWindow{{Name: "7 days", Used: 10}},
+	}, other)
+
+	// manual Refresh of every allowance reads the account agy is on once, as printOnly
+	AskEveryClaudeUsage()
+	gotCards := SubscriptionUsage(Asked(ctx))
+	if got := reads(); len(got) != 1 || got[0] != on {
+		t.Fatalf("Refresh all read %q, want once, printOnly, for %s", got, on)
+	}
+	var onCard, otherCard *SubscriptionQuota
+	for i := range gotCards {
+		if gotCards[i].Provider != card {
+			continue
+		}
+		if strings.EqualFold(gotCards[i].User, on) {
+			onCard = &gotCards[i]
+		} else if strings.EqualFold(gotCards[i].User, other) {
+			otherCard = &gotCards[i]
+		}
+	}
+	if onCard == nil || onCard.Error != "" || onCard.Plan != "Antigravity Pro" || onCard.ReadAt == nil {
+		t.Fatalf("agy-cli's active card after Refresh all: %+v", onCard)
+	}
+	if otherCard == nil || otherCard.Plan != "Kept Other Plan" || otherCard.AsOf == nil {
+		t.Fatalf("agy-cli's other kept card after Refresh all: %+v", otherCard)
+	}
+
+	// a subsequent unasked or page-open read does not read agy again
+	AskUsage()
+	SubscriptionUsage(ctx)
+	AskClaudeUsage()
+	SubscriptionUsage(Asked(ctx))
+	if got := reads(); len(got) != 1 {
+		t.Fatalf("later non-Refresh-all reads read agy again: %q", got)
+	}
+
+	// another manual Refresh all reads once more
+	AskEveryClaudeUsage()
+	SubscriptionUsage(Asked(ctx))
+	if got := reads(); len(got) != 2 || got[1] != on {
+		t.Fatalf("second Refresh all read %q, want a second printOnly read for %s", got, on)
+	}
+
+	// an agy-cli too old to read with printOnly is still not asked on Refresh all
+	agyPluginVersion = func(plugin.Provider) string { return "0.1.185" }
+	AskEveryClaudeUsage()
+	gotCards = SubscriptionUsage(Asked(ctx))
+	if got := reads(); len(got) != 2 {
+		t.Fatalf("Refresh all with old agy-cli read %q", got)
+	}
+	var oldOn *SubscriptionQuota
+	for i := range gotCards {
+		if gotCards[i].Provider == card && strings.EqualFold(gotCards[i].User, on) {
+			oldOn = &gotCards[i]
+		}
+	}
+	if oldOn == nil || !strings.Contains(oldOn.ReadError, "older than "+agyPrintOnlyMin) {
+		t.Fatalf("Refresh all with old agy-cli: %+v", oldOn)
 	}
 }

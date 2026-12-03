@@ -964,6 +964,7 @@ func markClaudeAsk(every bool) {
 	if g := claudeAskGeneration.Add(1); every {
 		claudeEveryAt.Store(at)
 		claudeEveryAsked.Store(g)
+		markAgyEveryAsked(at)
 	}
 	loginUsageCache.Unlock()
 	subscriptionUsageCache.Unlock()
@@ -981,9 +982,10 @@ func AskClaudeUsage() { askClaudeUsage(false) }
 // while each saved Claude account kept its old reading, which only its
 // own card's refresh read again). As AskClaudeUsage, and each saved
 // Claude account's /usage is run too, as its card's refresh runs it, the
-// 30-second floor and all. Opening the page, its timer and `magpie
-// quota` ask with AskClaudeUsage, which starts no saved account's Claude
-// Code (savedRefresh).
+// 30-second floor and all, and agy-cli's active account is read once as
+// printOnly (#8768). Opening the page, its timer and `magpie quota` ask
+// with AskClaudeUsage, which starts no saved account's Claude Code
+// (savedRefresh) and reads nothing from agy.
 func AskEveryClaudeUsage() { askClaudeUsage(true) }
 
 func askClaudeUsage(every bool) {

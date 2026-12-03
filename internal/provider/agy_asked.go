@@ -16,6 +16,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/update"
@@ -82,6 +84,37 @@ func isAgyAsked(ctx context.Context) bool {
 	return on
 }
 
+// agyEveryAsked is the ask generation of the user's last manual refresh of
+// every allowance (AskEveryClaudeUsage, &all=1): the next whole-page read
+// refreshes agy-cli's active account once as printOnly, keeping other
+// accounts' last readings intact (#8768). Opening the page and unasked reads
+// do not bump it, and an ask is only honored within claudeEveryFor so a later
+// read after a hidden or idle period does not trigger a stale ask.
+var (
+	agyEveryAsked atomic.Uint64
+	agyEveryRead  atomic.Uint64
+	agyEveryAt    atomic.Int64
+)
+
+func markAgyEveryAsked(at int64) {
+	agyEveryAt.Store(at)
+	agyEveryAsked.Add(1)
+}
+
+func takeAgyEveryAsked() bool {
+	for {
+		want := agyEveryAsked.Load()
+		seen := agyEveryRead.Load()
+		if want <= seen {
+			return false
+		}
+		if agyEveryRead.CompareAndSwap(seen, want) {
+			at := agyEveryAt.Load()
+			return at != 0 && time.Since(time.Unix(0, at)) < claudeEveryFor
+		}
+	}
+}
+
 // agyRefreshed is the refresh of agy-cli's card ctx is, if it is one the
 // user asked for of that card alone.
 func agyRefreshed(ctx context.Context, pp plugin.Provider) (cardRefresh, bool) {
@@ -112,10 +145,14 @@ func agyOnAmong(ls []Login) (Login, string) {
 }
 
 // agyCardFetches are agy-cli's cards: on a refresh of its card the user
-// asked for, the one reading of the account agy is on; otherwise what was
-// kept of each account, the one agy is on saying it is read when the user
-// refreshes it. Only a refresh asks agy.
+// asked for, the one reading of the account agy is on; on a manual refresh
+// of every allowance (AskEveryClaudeUsage, &all=1), that same one reading
+// alongside any other account's kept reading; otherwise what was kept of
+// each account, the one agy is on saying it is read when the user
+// refreshes it. Only an explicit refresh asks agy.
 func agyCardFetches(ctx context.Context, via func(string) context.Context, hidden map[string]bool) []func() SubscriptionQuota {
+	_, one := refreshing(ctx)
+	readAll := !one && wasAsked(ctx) && takeAgyEveryAsked()
 	pp, ok := agyCLIPlugin()
 	if !ok || hidden[PluginID(pp.ID)] || hidden[pp.ID] {
 		return nil
@@ -134,6 +171,24 @@ func agyCardFetches(ctx context.Context, via func(string) context.Context, hidde
 			q, user := agyAskedCard(via(PluginID(pp.ID)), pp, ls, r.user)
 			return named(q, user)
 		}}
+	}
+	if readAll {
+		kept := keptAgyUsage(ls)
+		on, why := agyOnAmong(ls)
+		var out []func() SubscriptionQuota
+		if why == "" {
+			out = append(out, func() SubscriptionQuota {
+				q, user := agyAskedCard(via(PluginID(pp.ID)), pp, ls, on.User)
+				return named(q, user)
+			})
+		}
+		for user, q := range kept {
+			if why == "" && on.User != "" && strings.EqualFold(user, on.User) {
+				continue
+			}
+			out = append(out, func() SubscriptionQuota { return named(q, user) })
+		}
+		return out
 	}
 	var out []func() SubscriptionQuota
 	for user, q := range keptAgyUsage(ls) {
